@@ -1,0 +1,308 @@
+// FlClash 覆写脚本 v7
+// 分流 + 防 DNS/WebRTC 泄露 + 同国并发 + 功能分组 + AI/Gemini 分组 + AdGuard 广告规则 + 去假节点 + 省电
+// v7: 加 Qure Color 图标集(各代理组 icon)、STUN 强制走代理防 WebRTC 漏真实 IP、
+//     Gemini 独立分组(香港优先,实测可用;ChatGPT/Claude 仍走非香港 AI 组)、规则去重
+const main = (config) => {
+  /* ===== 1. 全局 ===== */
+  Object.assign(config, {
+    "mixed-port": config["mixed-port"] || 7890,
+    "unified-delay": true,
+    "tcp-concurrent": true,
+    "keep-alive-interval": 60,
+    "find-process-mode": "off",
+    ipv6: false,
+  });
+  delete config["global-client-fingerprint"];
+  config.profile = { ...config.profile, "store-selected": true, "store-fake-ip": true };
+  config.sniffer = {
+    enable: true,
+    "parse-pure-ip": true,
+    sniff: {
+      TLS: { ports: [443, 8443] },
+      HTTP: { ports: [80, "8080-8880"] },
+      QUIC: { ports: [443, 8443] },
+    },
+  };
+  if (config.tun && config.tun.enable) {
+    config.tun["dns-hijack"] = ["any:53", "tcp://any:53"];
+  }
+
+  /* ===== 2. 防 DNS 泄露 ===== */
+  const cnDoh = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"];
+  const abroadDoh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]; // 用 IP,免 bootstrap
+  config.dns = {
+    enable: true,
+    ipv6: false,
+    "respect-rules": true,
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/16",
+    "fake-ip-filter": [
+      "+.lan", "+.local", "+.localdomain",
+      "time.*.com", "ntp.*.com", "+.pool.ntp.org",
+      "+.stun.*.*", "stun.*.*", "+.turn.*.*", "turn.*.*", "localhost.ptlogin2.qq.com",
+      "+.msftconnecttest.com", "+.msftncsi.com",
+      "+.push.apple.com", "+.apple.com.edgekey.net",
+      "+.windowsupdate.com", "+.xboxlive.com",
+    ],
+    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+    "proxy-server-nameserver": cnDoh,
+    nameserver: abroadDoh,
+    "nameserver-policy": {
+      "geosite:cn,private": cnDoh,
+      "+.hicloud.com": cnDoh, // 直连测速域名走国内 DoH
+    },
+  };
+
+  /* ===== 3. 节点清洗 + 地区组 ===== */
+  const HC = {
+    url: "http://cp.cloudflare.com/generate_204",
+    interval: 900,
+    timeout: 5000,
+    "expected-status": 204,
+  };
+  const DIRECT_URL = "http://connectivitycheck.platform.hicloud.com/generate_204";
+
+  // 缩写必须独立出现(两侧不是字母),避免 Australia/Russia 被当成 US
+  const code = (...cs) => cs.map((c) => `(^|[^A-Za-z])${c}([^A-Za-z]|$)`).join("|");
+  // 图标集:Qure Color,走 jsDelivr CDN(国内可达);FlClash 直接读代理组 icon 字段
+  const ICON = "https://testingcf.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color/";
+  const regions = [
+    { name: "香港", icon: "🇭🇰", img: "Hong_Kong.png", re: new RegExp(`🇭🇰|香港|Hong ?Kong|${code("HK", "HKG")}`, "i") },
+    { name: "台湾", img: "Taiwan.png", icon: "🇹🇼", re: new RegExp(`🇹🇼|台湾|台灣|Taiwan|${code("TW", "TWN")}`, "i") },
+    { name: "日本", img: "Japan.png", icon: "🇯🇵", re: new RegExp(`🇯🇵|日本|东京|大阪|Japan|${code("JP", "JPN")}`, "i") },
+    { name: "新加坡", img: "Singapore.png", icon: "🇸🇬", re: new RegExp(`🇸🇬|新加坡|狮城|Singapore|${code("SG", "SGP")}`, "i") },
+    { name: "美国", img: "United_States.png", icon: "🇺🇸", re: new RegExp(`🇺🇸|美国|美國|United ?States|${code("US", "USA")}`, "i") },
+    { name: "韩国", img: "Korea.png", icon: "🇰🇷", re: new RegExp(`🇰🇷|韩国|韓國|Korea|${code("KR", "KOR")}`, "i") },
+  ];
+  const junk = /剩余|流量|到期|过期|重置|距离|官网|最新网址|网址|套餐|订阅|客服|工单|公告|expire|traffic|reset|remaining|website|official/i;
+
+  // 假节点:名字是提示信息,或地址是占位 IP,或端口是 0/1(direct 等无 server 类型不判)
+  const NO_SERVER = new Set(["direct", "reject", "dns", "reject-drop", "pass", "compatible"]);
+  const isFake = (p) =>
+    junk.test(p.name) ||
+    (!NO_SERVER.has(String(p.type).toLowerCase()) &&
+      (!p.server ||
+        ["127.0.0.1", "0.0.0.0", "localhost", "::1"].includes(String(p.server)) ||
+        [0, 1, "0", "1"].includes(p.port)));
+
+  config.proxies = (config.proxies || []).filter((p) => !isFake(p));
+  const allNodes = config.proxies.map((p) => p.name);
+  const providers = Object.keys(config["proxy-providers"] || {});
+
+  for (const name of providers) {
+    const pv = config["proxy-providers"][name];
+    const old = pv["exclude-filter"];
+    pv["exclude-filter"] = old ? `(?i)(${junk.source})|(${old})` : "(?i)" + junk.source;
+    pv["health-check"] = { enable: true, url: HC.url, interval: HC.interval, lazy: true };
+  }
+
+  const ci = (re) => "(?i)" + re.source;
+  const lbGroups = [];
+  const autoGroups = [];
+  const used = new Set();
+
+  const build = (label, icon, img, list, providerOpt) => {
+    const src = {};
+    if (list.length) src.proxies = list;
+    if (providers.length) { src.use = providers; Object.assign(src, providerOpt); }
+    if (!src.proxies && !src.use) return;
+    lbGroups.push({
+      name: `${icon} ${label}-并发`, type: "load-balance", icon: ICON + img,
+      strategy: "consistent-hashing", ...HC, lazy: true, ...src,
+    });
+    autoGroups.push({
+      name: `${icon} ${label}-自动`, type: "url-test", icon: ICON + img,
+      tolerance: 100, ...HC, lazy: true, ...src,
+    });
+  };
+
+  for (const r of regions) {
+    const list = allNodes.filter((n) => r.re.test(n));
+    list.forEach((n) => used.add(n));
+    build(r.name, r.icon, r.img, list, { filter: ci(r.re) });
+  }
+
+  const others = allNodes.filter((n) => !used.has(n));
+  if (others.length || providers.length) {
+    const src = {};
+    if (others.length) src.proxies = others;
+    if (providers.length) {
+      src.use = providers;
+      src["exclude-filter"] = regions.map((r) => ci(r.re)).join("|").replace(/\|\(\?i\)/g, "|");
+    }
+    autoGroups.push({
+      name: "🌐 其他-自动", type: "url-test", icon: ICON + "Global.png",
+      tolerance: 100, ...HC, lazy: true, ...src,
+    });
+  }
+
+  /* ===== 4. 功能分组(整体替换订阅原分组) ===== */
+  const MAIN = "🚀 节点选择";
+  const autoNames = autoGroups.map((g) => g.name);
+  const lbNames = lbGroups.map((g) => g.name);
+
+  // AI:排除香港和"其他",优先 美 > 日 > 新 > 台 > 韩
+  const aiOrder = [/美国/, /日本/, /新加坡/, /台湾/, /韩国/];
+  const rank = (n) => {
+    const i = aiOrder.findIndex((re) => re.test(n));
+    return i < 0 ? 99 : i;
+  };
+  const aiNames = autoNames
+    .filter((n) => !/香港|HK|其他/i.test(n))
+    .sort((a, b) => rank(a) - rank(b));
+  // Gemini:香港已开放且实测可用,放最前;AI Studio/API 香港未开放,仍走 AI 组
+  const hkNames = [...autoNames, ...lbNames].filter((n) => /香港/.test(n));
+  const geminiNames = [...new Set([...hkNames, ...aiNames])];
+
+  const proxyFirst = () => ({ type: "select", proxies: [MAIN, ...autoNames, "DIRECT"] });
+  const directFirst = () => ({
+    type: "select",
+    url: DIRECT_URL,
+    proxies: ["DIRECT", MAIN, ...autoNames],
+  });
+
+  const selector = { name: MAIN, type: "select", icon: ICON + "Proxy.png", proxies: [...lbNames, ...autoNames, "DIRECT"] };
+  const funcGroups = [
+    // WebRTC: 默认走代理以降低真实公网 IP 暴露风险；可在客户端手动切换直连/拦截
+    { name: "🧊 WebRTC", type: "select", icon: ICON + "Global.png", proxies: [MAIN, "DIRECT", "REJECT-DROP"] },
+    { name: "🤖 AI", type: "select", icon: ICON + "AI.png", proxies: [...aiNames, MAIN, "DIRECT"] },
+    { name: "✨ Gemini", type: "select", icon: ICON + "Google.png", proxies: [...geminiNames, MAIN, "DIRECT"] },
+    { name: "✈️ Telegram", icon: ICON + "Telegram.png", ...proxyFirst() },
+    { name: "🎬 流媒体", icon: ICON + "Streaming.png", ...proxyFirst() },
+    { name: "💬 社交媒体", icon: ICON + "Twitter.png", ...proxyFirst() },
+    { name: "🍎 苹果服务", icon: ICON + "Apple.png", ...directFirst() },
+    { name: "Ⓜ️ 微软服务", icon: ICON + "Microsoft.png", ...directFirst() },
+    { name: "🛑 广告拦截", type: "select", icon: ICON + "AdBlack.png", proxies: ["REJECT-DROP", "DIRECT", "REJECT"] },
+    { name: "🐟 漏网之鱼", type: "select", icon: ICON + "Final.png", proxies: [MAIN, "DIRECT"] },
+  ];
+  const ours = new Set([MAIN, ...funcGroups.map((g) => g.name), ...lbNames, ...autoNames]);
+  config["proxy-groups"] = [selector, ...funcGroups, ...lbGroups, ...autoGroups];
+
+  /* ===== 5. 规则 ===== */
+  // AdGuard 合并规则(217heidai/adblockfilters 转换的 mihomo 版)
+  config["rule-providers"] = {
+    ...(config["rule-providers"] || {}),
+    adguard: {
+      type: "http",
+      behavior: "domain",
+      format: "yaml",
+      url: "https://github.com/217heidai/adblockfilters/releases/download/rule/adblockmihomo.yaml",
+      path: "./ruleset/adblockmihomo.yaml",
+      interval: 86400,
+      proxy: MAIN,
+    },
+  };
+
+  const myRules = [
+    "GEOSITE,private,DIRECT",
+    "GEOIP,private,DIRECT,no-resolve",
+
+    // WebRTC 防泄露:国内 STUN 若命中 GEOSITE,cn/GEOIP,CN 直连,会回显真实 IP
+    "DOMAIN-REGEX,(^|\\.)(stun|turn)[0-9]*\\.,🧊 WebRTC",
+    "DST-PORT,3478,🧊 WebRTC",
+    "DST-PORT,5349,🧊 WebRTC",
+    "DST-PORT,19302-19309,🧊 WebRTC",
+    // 误杀白名单放这里,例如:
+    // "DOMAIN-SUFFIX,example.com,DIRECT",
+
+    // AI(放在广告规则前,避免被误杀)
+    // Gemini 必须在 category-ai-!cn 之前,否则会被 AI 组截走
+    "DOMAIN-SUFFIX,gemini.google.com,✨ Gemini",
+    "DOMAIN,proactivebackend-pa.googleapis.com,✨ Gemini",
+    "GEOSITE,category-ai-!cn,🤖 AI",
+    "GEOSITE,openai,🤖 AI",
+    "GEOSITE,anthropic,🤖 AI",
+    "DOMAIN-SUFFIX,claude.ai,🤖 AI",
+    "DOMAIN-SUFFIX,claude.com,🤖 AI",
+    "DOMAIN-SUFFIX,claudeusercontent.com,🤖 AI",
+    "DOMAIN-SUFFIX,anthropic.com,🤖 AI",
+    "DOMAIN-SUFFIX,openai.com,🤖 AI",
+    "DOMAIN-SUFFIX,chatgpt.com,🤖 AI",
+    "DOMAIN-SUFFIX,oaistatic.com,🤖 AI",
+    "DOMAIN-SUFFIX,oaiusercontent.com,🤖 AI",
+    "DOMAIN-SUFFIX,aistudio.google.com,🤖 AI",
+    "DOMAIN-SUFFIX,generativelanguage.googleapis.com,🤖 AI",
+    "DOMAIN-SUFFIX,perplexity.ai,🤖 AI",
+    "DOMAIN-SUFFIX,x.ai,🤖 AI",
+    "DOMAIN-SUFFIX,grok.com,🤖 AI",
+    "DOMAIN-SUFFIX,copilot.microsoft.com,🤖 AI",
+
+    // X / Twitter 短链接与静态资源：必须放在 AdGuard 规则之前，避免 t.co 被误拦截
+    "DOMAIN-SUFFIX,t.co,💬 社交媒体",
+    "DOMAIN-SUFFIX,x.com,💬 社交媒体",
+    "DOMAIN-SUFFIX,twitter.com,💬 社交媒体",
+    "DOMAIN-SUFFIX,twimg.com,💬 社交媒体",
+
+    // 广告
+    "RULE-SET,adguard,🛑 广告拦截",
+    "GEOSITE,category-httpdns-cn,🛑 广告拦截",
+    "GEOSITE,category-ads-all,🛑 广告拦截",
+
+    // Telegram
+    "GEOSITE,telegram,✈️ Telegram",
+    "GEOIP,telegram,✈️ Telegram,no-resolve",
+
+    // 流媒体
+    "GEOSITE,netflix,🎬 流媒体",
+    "GEOSITE,disney,🎬 流媒体",
+    "GEOSITE,youtube,🎬 流媒体",
+    "GEOSITE,spotify,🎬 流媒体",
+    "GEOSITE,hbo,🎬 流媒体",
+    "GEOSITE,primevideo,🎬 流媒体",
+    "GEOSITE,twitch,🎬 流媒体",
+    "GEOIP,netflix,🎬 流媒体,no-resolve",
+
+    // 社交
+    "GEOSITE,twitter,💬 社交媒体",
+    "GEOSITE,facebook,💬 社交媒体",
+    "GEOSITE,instagram,💬 社交媒体",
+    "GEOSITE,whatsapp,💬 社交媒体",
+    "GEOSITE,discord,💬 社交媒体",
+    "GEOSITE,reddit,💬 社交媒体",
+    "GEOSITE,pinterest,💬 社交媒体",
+    "GEOSITE,linkedin,💬 社交媒体",
+    "GEOSITE,line,💬 社交媒体",
+    "GEOIP,twitter,💬 社交媒体,no-resolve",
+    "GEOIP,facebook,💬 社交媒体,no-resolve",
+
+    // 苹果(@cn 在前;APNs 段直连防通知延迟)
+    "IP-CIDR,17.0.0.0/8,🍎 苹果服务,no-resolve",
+    "GEOSITE,apple@cn,DIRECT",
+    "GEOSITE,apple,🍎 苹果服务",
+
+    // 微软
+    // "GEOSITE,github," + MAIN,
+    "GEOSITE,microsoft@cn,DIRECT",
+    "GEOSITE,microsoft,Ⓜ️ 微软服务",
+  ];
+
+  // 订阅原规则:目标改写到新分组,避免"找不到分组"
+  const fix = (t) => {
+    if (/^(DIRECT|REJECT|REJECT-DROP|PASS)$/.test(t) || ours.has(t)) return t;
+    if (/直连|DIRECT|国内/i.test(t)) return "DIRECT";
+    if (/拦截|广告|屏蔽|REJECT|adblock/i.test(t)) return "🛑 广告拦截";
+    return MAIN;
+  };
+  const origin = (config.rules || [])
+    .filter((r) => typeof r === "string")
+    .filter((r) => !/^(MATCH|AND|OR|NOT|SUB-RULE)\b/.test(r))
+    .map((r) => {
+      const p = r.split(",");
+      if (p.length >= 3) {
+        const i = p[0].trim() === "DOMAIN-REGEX" ? p.length - 1 : 2;
+        p[i] = fix(p[i].trim());
+      }
+      return p.join(",");
+    });
+
+  config.rules = [...new Set([
+    ...myRules,
+    ...origin,
+    "GEOSITE,cn,DIRECT",
+    "GEOIP,CN,DIRECT",
+    "GEOSITE,geolocation-!cn," + MAIN,
+    "MATCH,🐟 漏网之鱼",
+  ])];
+
+  return config;
+};
